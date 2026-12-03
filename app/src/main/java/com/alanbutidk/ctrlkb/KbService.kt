@@ -1,0 +1,262 @@
+package com.alanbutidk.ctrlkb
+
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
+
+class KbService : InputMethodService() {
+
+    private enum class Mod { OFF, ONCE, LOCK }
+
+    private class Key(val label: String, val shifted: String, val code: Int)
+
+    private var ctrl = Mod.OFF
+    private var alt = Mod.OFF
+    private var shift = Mod.OFF
+    private val modViews = HashMap<String, TextView>()
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val keyBg = 0xFF3A3A3A.toInt()
+    private val onceBg = 0xFF1E88E5.toInt()
+    private val lockBg = 0xFFFB8C00.toInt()
+
+    override fun onEvaluateInputViewShown(): Boolean {
+        super.onEvaluateInputViewShown()
+        return true
+    }
+
+    override fun onCreateInputView(): View {
+        modViews.clear()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF1B1B1B.toInt())
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+
+        val fnRow = row((1..12).map { special("F$it", KeyEvent.KEYCODE_F1 + it - 1) })
+        fnRow.visibility = View.GONE
+        val fnToggle = cell("Fn")
+        fnToggle.setOnClickListener {
+            fnRow.visibility = if (fnRow.visibility == View.GONE) View.VISIBLE else View.GONE
+        }
+
+        root.addView(fnRow)
+        root.addView(row(listOf(
+            special("Esc", KeyEvent.KEYCODE_ESCAPE),
+            special("Tab", KeyEvent.KEYCODE_TAB),
+            modCell("Ctrl", { ctrl }, { ctrl = it }),
+            modCell("Alt", { alt }, { alt = it }),
+            modCell("Shift", { shift }, { shift = it }),
+            fnToggle,
+            special("⌫", KeyEvent.KEYCODE_DEL, true, 1.3f),
+            special("⏎", KeyEvent.KEYCODE_ENTER, false, 1.3f)
+        )))
+        root.addView(row(listOf(
+            special("←", KeyEvent.KEYCODE_DPAD_LEFT, true),
+            special("↑", KeyEvent.KEYCODE_DPAD_UP, true),
+            special("↓", KeyEvent.KEYCODE_DPAD_DOWN, true),
+            special("→", KeyEvent.KEYCODE_DPAD_RIGHT, true),
+            special("Home", KeyEvent.KEYCODE_MOVE_HOME),
+            special("End", KeyEvent.KEYCODE_MOVE_END),
+            special("PgUp", KeyEvent.KEYCODE_PAGE_UP, true),
+            special("PgDn", KeyEvent.KEYCODE_PAGE_DOWN, true),
+            special("Del", KeyEvent.KEYCODE_FORWARD_DEL, true)
+        )))
+        root.addView(row(digits().map { keyCell(it) }))
+        root.addView(row(letters("qwertyuiop").map { keyCell(it) }))
+        root.addView(row(letters("asdfghjkl").map { keyCell(it) }))
+        root.addView(row(
+            letters("zxcvbnm").map { keyCell(it) } + listOf(
+                keyCell(Key(",", "<", KeyEvent.KEYCODE_COMMA)),
+                keyCell(Key(".", ">", KeyEvent.KEYCODE_PERIOD)),
+                keyCell(Key("/", "?", KeyEvent.KEYCODE_SLASH))
+            )
+        ))
+
+        val space = cell("space", 3f)
+        space.setOnClickListener {
+            if (plain()) currentInputConnection?.commitText(" ", 1) else sendKey(KeyEvent.KEYCODE_SPACE)
+            release()
+        }
+        root.addView(row(listOf(
+            keyCell(Key("`", "~", KeyEvent.KEYCODE_GRAVE)),
+            keyCell(Key("-", "_", KeyEvent.KEYCODE_MINUS)),
+            keyCell(Key("=", "+", KeyEvent.KEYCODE_EQUALS)),
+            keyCell(Key("[", "{", KeyEvent.KEYCODE_LEFT_BRACKET)),
+            keyCell(Key("]", "}", KeyEvent.KEYCODE_RIGHT_BRACKET)),
+            keyCell(Key("\\", "|", KeyEvent.KEYCODE_BACKSLASH)),
+            keyCell(Key(";", ":", KeyEvent.KEYCODE_SEMICOLON)),
+            keyCell(Key("'", "\"", KeyEvent.KEYCODE_APOSTROPHE)),
+            space
+        )))
+
+        return root
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        handler.removeCallbacksAndMessages(null)
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun digits() = "1234567890".map {
+        Key(it.toString(), ")!@#$%^&*("[it - '0'].toString(), KeyEvent.KEYCODE_0 + (it - '0'))
+    }
+
+    private fun letters(s: String) = s.map {
+        Key(it.toString(), it.uppercase(), KeyEvent.KEYCODE_A + (it - 'a'))
+    }
+
+    private fun bg(color: Int): StateListDrawable {
+        fun shape(fill: Int, stroke: Int, w: Int) = GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(4).toFloat()
+            setStroke(w, stroke)
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), shape(0xFF607D8B.toInt(), Color.BLACK, dp(1)))
+            addState(intArrayOf(android.R.attr.state_focused), shape(color, Color.WHITE, dp(2)))
+            addState(intArrayOf(), shape(color, Color.BLACK, dp(1)))
+        }
+    }
+
+    private fun cell(label: String, weight: Float = 1f): TextView = TextView(this).apply {
+        text = label
+        gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        textSize = 14f
+        isFocusable = true
+        isClickable = true
+        background = bg(keyBg)
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
+            setMargins(dp(1), dp(1), dp(1), dp(1))
+        }
+    }
+
+    private fun row(views: List<View>) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+        )
+        views.forEach { addView(it) }
+    }
+
+    private fun keyCell(k: Key, weight: Float = 1f): TextView {
+        val v = cell(k.label, weight)
+        v.setOnClickListener { typeKey(k) }
+        return v
+    }
+
+    private fun special(label: String, code: Int, repeat: Boolean = false, weight: Float = 1f): TextView {
+        val v = cell(label, weight)
+        v.setOnClickListener {
+            sendKey(code)
+            release()
+        }
+        if (repeat) {
+            v.setOnTouchListener { view, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        view.isPressed = true
+                        sendKey(code)
+                        release()
+                        startRepeat(code)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        view.isPressed = false
+                        handler.removeCallbacksAndMessages(null)
+                    }
+                }
+                true
+            }
+        }
+        return v
+    }
+
+    private fun modCell(name: String, get: () -> Mod, set: (Mod) -> Unit): TextView {
+        val v = cell(name)
+        modViews[name] = v
+        v.setOnClickListener {
+            set(if (get() == Mod.OFF) Mod.ONCE else Mod.OFF)
+            paint()
+        }
+        v.setOnLongClickListener {
+            set(Mod.LOCK)
+            paint()
+            true
+        }
+        return v
+    }
+
+    private fun startRepeat(code: Int) {
+        val r = object : Runnable {
+            override fun run() {
+                sendKey(code)
+                handler.postDelayed(this, 50)
+            }
+        }
+        handler.postDelayed(r, 400)
+    }
+
+    private fun paint() {
+        listOf("Ctrl" to ctrl, "Alt" to alt, "Shift" to shift).forEach { (n, m) ->
+            modViews[n]?.background = bg(
+                when (m) {
+                    Mod.OFF -> keyBg
+                    Mod.ONCE -> onceBg
+                    Mod.LOCK -> lockBg
+                }
+            )
+        }
+    }
+
+    private fun release() {
+        if (ctrl == Mod.ONCE) ctrl = Mod.OFF
+        if (alt == Mod.ONCE) alt = Mod.OFF
+        if (shift == Mod.ONCE) shift = Mod.OFF
+        paint()
+    }
+
+    private fun plain() = ctrl == Mod.OFF && alt == Mod.OFF
+
+    private fun typeKey(k: Key) {
+        if (plain()) {
+            currentInputConnection?.commitText(if (shift != Mod.OFF) k.shifted else k.label, 1)
+        } else {
+            sendKey(k.code)
+        }
+        release()
+    }
+
+    private fun sendKey(code: Int) {
+        val ic = currentInputConnection ?: return
+        val held = ArrayList<Pair<Int, Int>>()
+        if (ctrl != Mod.OFF) held += KeyEvent.KEYCODE_CTRL_LEFT to (KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON)
+        if (alt != Mod.OFF) held += KeyEvent.KEYCODE_ALT_LEFT to (KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON)
+        if (shift != Mod.OFF) held += KeyEvent.KEYCODE_SHIFT_LEFT to (KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON)
+
+        val t = SystemClock.uptimeMillis()
+        var meta = 0
+        for ((kc, f) in held) {
+            meta = meta or f
+            ic.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, kc, 0, meta))
+        }
+        ic.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0, meta))
+        ic.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0, meta))
+        for ((kc, f) in held.asReversed()) {
+            ic.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_UP, kc, 0, meta))
+            meta = meta and f.inv()
+        }
+    }
+}
