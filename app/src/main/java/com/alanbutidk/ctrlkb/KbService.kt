@@ -13,6 +13,13 @@ import android.view.MotionEvent
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.security.SecureRandom
+import java.util.concurrent.Callable
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class KbService : InputMethodService() {
 
@@ -25,6 +32,11 @@ class KbService : InputMethodService() {
     private var shift = Mod.OFF
     private val modViews = HashMap<String, TextView>()
     private val handler = Handler(Looper.getMainLooper())
+    private val remoteHandler = Handler(Looper.getMainLooper())
+
+    private var server: RemoteServer? = null
+    private var statusView: TextView? = null
+    private var statusText = ""
 
     private val keyBg = 0xFF3A3A3A.toInt()
     private val onceBg = 0xFF1E88E5.toInt()
@@ -35,6 +47,12 @@ class KbService : InputMethodService() {
         return true
     }
 
+    override fun onDestroy() {
+        server?.stop()
+        server = null
+        super.onDestroy()
+    }
+
     override fun onCreateInputView(): View {
         modViews.clear()
         val root = LinearLayout(this).apply {
@@ -43,6 +61,14 @@ class KbService : InputMethodService() {
             setPadding(dp(2), dp(2), dp(2), dp(2))
         }
 
+        val st = TextView(this).apply {
+            setTextColor(0xFF90CAF9.toInt())
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        statusView = st
+
         val fnRow = row((1..12).map { special("F$it", KeyEvent.KEYCODE_F1 + it - 1) })
         fnRow.visibility = View.GONE
         val fnToggle = cell("Fn")
@@ -50,6 +76,14 @@ class KbService : InputMethodService() {
             fnRow.visibility = if (fnRow.visibility == View.GONE) View.VISIBLE else View.GONE
         }
 
+        val rmt = cell("Rmt")
+        rmt.background = bg(if (server != null) onceBg else keyBg)
+        rmt.setOnClickListener {
+            toggleRemote()
+            rmt.background = bg(if (server != null) onceBg else keyBg)
+        }
+
+        root.addView(st)
         root.addView(fnRow)
         root.addView(row(listOf(
             special("Esc", KeyEvent.KEYCODE_ESCAPE),
@@ -58,14 +92,15 @@ class KbService : InputMethodService() {
             modCell("Alt", { alt }, { alt = it }),
             modCell("Shift", { shift }, { shift = it }),
             fnToggle,
-            special("⌫", KeyEvent.KEYCODE_DEL, true, 1.3f),
-            special("⏎", KeyEvent.KEYCODE_ENTER, false, 1.3f)
+            rmt,
+            special("\u232b", KeyEvent.KEYCODE_DEL, true, 1.2f),
+            special("\u23ce", KeyEvent.KEYCODE_ENTER, false, 1.2f)
         )))
         root.addView(row(listOf(
-            special("←", KeyEvent.KEYCODE_DPAD_LEFT, true),
-            special("↑", KeyEvent.KEYCODE_DPAD_UP, true),
-            special("↓", KeyEvent.KEYCODE_DPAD_DOWN, true),
-            special("→", KeyEvent.KEYCODE_DPAD_RIGHT, true),
+            special("\u2190", KeyEvent.KEYCODE_DPAD_LEFT, true),
+            special("\u2191", KeyEvent.KEYCODE_DPAD_UP, true),
+            special("\u2193", KeyEvent.KEYCODE_DPAD_DOWN, true),
+            special("\u2192", KeyEvent.KEYCODE_DPAD_RIGHT, true),
             special("Home", KeyEvent.KEYCODE_MOVE_HOME),
             special("End", KeyEvent.KEYCODE_MOVE_END),
             special("PgUp", KeyEvent.KEYCODE_PAGE_UP, true),
@@ -100,6 +135,7 @@ class KbService : InputMethodService() {
             space
         )))
 
+        showStatus()
         return root
     }
 
@@ -239,12 +275,25 @@ class KbService : InputMethodService() {
         release()
     }
 
-    private fun sendKey(code: Int) {
+    private fun typeText(t: String) {
+        val ic = currentInputConnection ?: return
+        t.replace("\r", "").split("\n").forEachIndexed { i, part ->
+            if (i > 0) sendKey(KeyEvent.KEYCODE_ENTER, false, false, false)
+            if (part.isNotEmpty()) ic.commitText(part, 1)
+        }
+    }
+
+    private fun sendKey(
+        code: Int,
+        useCtrl: Boolean = ctrl != Mod.OFF,
+        useAlt: Boolean = alt != Mod.OFF,
+        useShift: Boolean = shift != Mod.OFF
+    ) {
         val ic = currentInputConnection ?: return
         val held = ArrayList<Pair<Int, Int>>()
-        if (ctrl != Mod.OFF) held += KeyEvent.KEYCODE_CTRL_LEFT to (KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON)
-        if (alt != Mod.OFF) held += KeyEvent.KEYCODE_ALT_LEFT to (KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON)
-        if (shift != Mod.OFF) held += KeyEvent.KEYCODE_SHIFT_LEFT to (KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON)
+        if (useCtrl) held += KeyEvent.KEYCODE_CTRL_LEFT to (KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON)
+        if (useAlt) held += KeyEvent.KEYCODE_ALT_LEFT to (KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON)
+        if (useShift) held += KeyEvent.KEYCODE_SHIFT_LEFT to (KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON)
 
         val t = SystemClock.uptimeMillis()
         var meta = 0
@@ -258,5 +307,68 @@ class KbService : InputMethodService() {
             ic.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_UP, kc, 0, meta))
             meta = meta and f.inv()
         }
+    }
+
+    private fun remoteInput(o: JSONObject): Boolean {
+        val task = FutureTask(Callable {
+            if (currentInputConnection == null) {
+                false
+            } else {
+                if (o.has("t")) {
+                    typeText(o.getString("t"))
+                } else {
+                    sendKey(o.getInt("k"), o.optBoolean("c"), o.optBoolean("a"), o.optBoolean("s"))
+                }
+                true
+            }
+        })
+        remoteHandler.post(task)
+        return try {
+            task.get(2, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun toggleRemote() {
+        val running = server
+        if (running != null) {
+            running.stop()
+            server = null
+            statusText = ""
+        } else {
+            val pin = "%06d".format(SecureRandom().nextInt(1_000_000))
+            val candidate = RemoteServer(8765, pin, ::remoteInput)
+            try {
+                candidate.start()
+                server = candidate
+                statusText = "http://" + localIp() + ":8765   PIN " + pin
+            } catch (e: Exception) {
+                statusText = "remote failed: " + e.message
+            }
+        }
+        showStatus()
+    }
+
+    private fun showStatus() {
+        statusView?.apply {
+            text = statusText
+            visibility = if (statusText.isEmpty()) View.GONE else View.VISIBLE
+        }
+    }
+
+    private fun localIp(): String {
+        try {
+            for (ni in NetworkInterface.getNetworkInterfaces().toList()) {
+                for (a in ni.inetAddresses.toList()) {
+                    if (a is Inet4Address && !a.isLoopbackAddress && a.isSiteLocalAddress) {
+                        return a.hostAddress ?: continue
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            return "?"
+        }
+        return "?"
     }
 }
