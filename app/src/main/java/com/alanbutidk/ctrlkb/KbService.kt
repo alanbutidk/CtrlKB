@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -27,10 +28,44 @@ class KbService : InputMethodService() {
 
     private class Key(val label: String, val shifted: String, val code: Int)
 
+    private class Layout(val name: String, val rows: List<String>)
+
+    private val layouts = listOf(
+        Layout("QWERTY", listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")),
+        Layout("QWERTZ", listOf("qwertzuiop", "asdfghjkl", "yxcvbnm")),
+        Layout("AZERTY", listOf("azertyuiop", "qsdfghjklm", "wxcvbn")),
+        Layout("Dvorak", listOf("',.pyfgcrl", "aoeuidhtns", ";qjkxbmwvz")),
+        Layout("Colemak", listOf("qwfpgjluy;", "arstdhneio", "zxcvbkm"))
+    )
+
+    private val table: Map<Char, Key> = buildMap {
+        for (c in 'a'..'z') put(c, Key(c.toString(), c.uppercase(), KeyEvent.KEYCODE_A + (c - 'a')))
+        for (c in '0'..'9') {
+            put(c, Key(c.toString(), ")!@#$%^&*("[c - '0'].toString(), KeyEvent.KEYCODE_0 + (c - '0')))
+        }
+        listOf(
+            Triple('`', "~", KeyEvent.KEYCODE_GRAVE),
+            Triple('-', "_", KeyEvent.KEYCODE_MINUS),
+            Triple('=', "+", KeyEvent.KEYCODE_EQUALS),
+            Triple('[', "{", KeyEvent.KEYCODE_LEFT_BRACKET),
+            Triple(']', "}", KeyEvent.KEYCODE_RIGHT_BRACKET),
+            Triple('\\', "|", KeyEvent.KEYCODE_BACKSLASH),
+            Triple(';', ":", KeyEvent.KEYCODE_SEMICOLON),
+            Triple('\'', "\"", KeyEvent.KEYCODE_APOSTROPHE),
+            Triple(',', "<", KeyEvent.KEYCODE_COMMA),
+            Triple('.', ">", KeyEvent.KEYCODE_PERIOD),
+            Triple('/', "?", KeyEvent.KEYCODE_SLASH)
+        ).forEach { (c, s, code) -> put(c, Key(c.toString(), s, code)) }
+    }
+
     private var ctrl = Mod.OFF
     private var alt = Mod.OFF
     private var shift = Mod.OFF
+    private var layoutIndex = 0
+    private var panelOpen = false
+    private var fnOpen = false
     private val modViews = HashMap<String, TextView>()
+    private val keyViews = ArrayList<Pair<Key, TextView>>()
     private val handler = Handler(Looper.getMainLooper())
     private val remoteHandler = Handler(Looper.getMainLooper())
 
@@ -41,6 +76,11 @@ class KbService : InputMethodService() {
     private val keyBg = 0xFF3A3A3A.toInt()
     private val onceBg = 0xFF1E88E5.toInt()
     private val lockBg = 0xFFFB8C00.toInt()
+
+    override fun onCreate() {
+        super.onCreate()
+        layoutIndex = getSharedPreferences("kb", MODE_PRIVATE).getInt("layout", 0).coerceIn(0, layouts.size - 1)
+    }
 
     override fun onEvaluateInputViewShown(): Boolean {
         super.onEvaluateInputViewShown()
@@ -55,6 +95,7 @@ class KbService : InputMethodService() {
 
     override fun onCreateInputView(): View {
         modViews.clear()
+        keyViews.clear()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF1B1B1B.toInt())
@@ -70,33 +111,51 @@ class KbService : InputMethodService() {
         statusView = st
 
         val fnRow = row((1..12).map { special("F$it", KeyEvent.KEYCODE_F1 + it - 1) })
-        fnRow.visibility = View.GONE
+        fnRow.visibility = if (fnOpen) View.VISIBLE else View.GONE
+
         val fnToggle = cell("Fn")
         fnToggle.setOnClickListener {
-            fnRow.visibility = if (fnRow.visibility == View.GONE) View.VISIBLE else View.GONE
+            it.buzz()
+            fnOpen = !fnOpen
+            fnRow.visibility = if (fnOpen) View.VISIBLE else View.GONE
         }
 
         val rmt = cell("Rmt")
         rmt.background = bg(if (server != null) onceBg else keyBg)
         rmt.setOnClickListener {
+            it.buzz()
             toggleRemote()
             rmt.background = bg(if (server != null) onceBg else keyBg)
         }
 
+        val lay = cell(layouts[layoutIndex].name)
+        lay.setOnClickListener {
+            it.buzz()
+            layoutIndex = (layoutIndex + 1) % layouts.size
+            getSharedPreferences("kb", MODE_PRIVATE).edit().putInt("layout", layoutIndex).apply()
+            setInputView(onCreateInputView())
+        }
+
+        val symRow = row("`-=[]\\;'/".map { keyCell(table.getValue(it)) })
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(symRow)
+            addView(row(listOf(fnToggle, rmt, lay)))
+            visibility = if (panelOpen) View.VISIBLE else View.GONE
+        }
+        val symToggle = cell("Sym", 1.1f)
+        symToggle.setOnClickListener {
+            it.buzz()
+            panelOpen = !panelOpen
+            panel.visibility = if (panelOpen) View.VISIBLE else View.GONE
+        }
+
         root.addView(st)
         root.addView(fnRow)
+        root.addView(panel)
         root.addView(row(listOf(
             special("Esc", KeyEvent.KEYCODE_ESCAPE),
             special("Tab", KeyEvent.KEYCODE_TAB),
-            modCell("Ctrl", { ctrl }, { ctrl = it }),
-            modCell("Alt", { alt }, { alt = it }),
-            modCell("Shift", { shift }, { shift = it }),
-            fnToggle,
-            rmt,
-            special("\u232b", KeyEvent.KEYCODE_DEL, true, 1.2f),
-            special("\u23ce", KeyEvent.KEYCODE_ENTER, false, 1.2f)
-        )))
-        root.addView(row(listOf(
             special("\u2190", KeyEvent.KEYCODE_DPAD_LEFT, true),
             special("\u2191", KeyEvent.KEYCODE_DPAD_UP, true),
             special("\u2193", KeyEvent.KEYCODE_DPAD_DOWN, true),
@@ -107,35 +166,27 @@ class KbService : InputMethodService() {
             special("PgDn", KeyEvent.KEYCODE_PAGE_DOWN, true),
             special("Del", KeyEvent.KEYCODE_FORWARD_DEL, true)
         )))
-        root.addView(row(digits().map { keyCell(it) }))
-        root.addView(row(letters("qwertyuiop").map { keyCell(it) }))
-        root.addView(row(letters("asdfghjkl").map { keyCell(it) }))
-        root.addView(row(
-            letters("zxcvbnm").map { keyCell(it) } + listOf(
-                keyCell(Key(",", "<", KeyEvent.KEYCODE_COMMA)),
-                keyCell(Key(".", ">", KeyEvent.KEYCODE_PERIOD)),
-                keyCell(Key("/", "?", KeyEvent.KEYCODE_SLASH))
-            )
-        ))
+        root.addView(row("1234567890".map { keyCell(table.getValue(it)) }))
+        letterRows(layouts[layoutIndex]).forEach { root.addView(it) }
 
-        val space = cell("space", 3f)
+        val space = cell("space", 3.2f)
         space.setOnClickListener {
+            it.buzz()
             if (plain()) currentInputConnection?.commitText(" ", 1) else sendKey(KeyEvent.KEYCODE_SPACE)
             release()
         }
         root.addView(row(listOf(
-            keyCell(Key("`", "~", KeyEvent.KEYCODE_GRAVE)),
-            keyCell(Key("-", "_", KeyEvent.KEYCODE_MINUS)),
-            keyCell(Key("=", "+", KeyEvent.KEYCODE_EQUALS)),
-            keyCell(Key("[", "{", KeyEvent.KEYCODE_LEFT_BRACKET)),
-            keyCell(Key("]", "}", KeyEvent.KEYCODE_RIGHT_BRACKET)),
-            keyCell(Key("\\", "|", KeyEvent.KEYCODE_BACKSLASH)),
-            keyCell(Key(";", ":", KeyEvent.KEYCODE_SEMICOLON)),
-            keyCell(Key("'", "\"", KeyEvent.KEYCODE_APOSTROPHE)),
-            space
+            modCell("Ctrl", { ctrl }, { ctrl = it }, 1.3f),
+            modCell("Alt", { alt }, { alt = it }, 1.3f),
+            symToggle,
+            keyCell(table.getValue(','), 0.9f),
+            space,
+            keyCell(table.getValue('.'), 0.9f),
+            special("\u23ce", KeyEvent.KEYCODE_ENTER, false, 1.5f)
         )))
 
         showStatus()
+        paint()
         return root
     }
 
@@ -144,14 +195,35 @@ class KbService : InputMethodService() {
         handler.removeCallbacksAndMessages(null)
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun letterRows(l: Layout): List<LinearLayout> {
+        val r1 = row(l.rows[0].map { keyCell(table.getValue(it)) })
 
-    private fun digits() = "1234567890".map {
-        Key(it.toString(), ")!@#$%^&*("[it - '0'].toString(), KeyEvent.KEYCODE_0 + (it - '0'))
+        val n2 = l.rows[1].length
+        val pad = (10 - n2) / 2f
+        val r2 = ArrayList<View>()
+        if (pad > 0f) r2 += spacer(pad)
+        l.rows[1].forEach { r2 += keyCell(table.getValue(it)) }
+        if (pad > 0f) r2 += spacer(pad)
+
+        val n3 = l.rows[2].length
+        val side = if (n3 <= 7) (10 - n3) / 2f else 1f
+        val w = (10 - 2 * side) / n3
+        val r3 = ArrayList<View>()
+        r3 += modCell("Shift", { shift }, { shift = it }, side, "\u21e7")
+        l.rows[2].forEach { r3 += keyCell(table.getValue(it), w) }
+        r3 += special("\u232b", KeyEvent.KEYCODE_DEL, true, side)
+
+        return listOf(r1, row(r2), row(r3))
     }
 
-    private fun letters(s: String) = s.map {
-        Key(it.toString(), it.uppercase(), KeyEvent.KEYCODE_A + (it - 'a'))
+    private fun View.buzz() {
+        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun spacer(weight: Float) = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight)
     }
 
     private fun bg(color: Int): StateListDrawable {
@@ -183,20 +255,25 @@ class KbService : InputMethodService() {
     private fun row(views: List<View>) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
         )
         views.forEach { addView(it) }
     }
 
     private fun keyCell(k: Key, weight: Float = 1f): TextView {
         val v = cell(k.label, weight)
-        v.setOnClickListener { typeKey(k) }
+        keyViews += k to v
+        v.setOnClickListener {
+            it.buzz()
+            typeKey(k)
+        }
         return v
     }
 
     private fun special(label: String, code: Int, repeat: Boolean = false, weight: Float = 1f): TextView {
         val v = cell(label, weight)
         v.setOnClickListener {
+            it.buzz()
             sendKey(code)
             release()
         }
@@ -205,6 +282,7 @@ class KbService : InputMethodService() {
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         view.isPressed = true
+                        view.buzz()
                         sendKey(code)
                         release()
                         startRepeat(code)
@@ -220,14 +298,22 @@ class KbService : InputMethodService() {
         return v
     }
 
-    private fun modCell(name: String, get: () -> Mod, set: (Mod) -> Unit): TextView {
-        val v = cell(name)
+    private fun modCell(
+        name: String,
+        get: () -> Mod,
+        set: (Mod) -> Unit,
+        weight: Float = 1f,
+        label: String = name
+    ): TextView {
+        val v = cell(label, weight)
         modViews[name] = v
         v.setOnClickListener {
+            it.buzz()
             set(if (get() == Mod.OFF) Mod.ONCE else Mod.OFF)
             paint()
         }
         v.setOnLongClickListener {
+            it.buzz()
             set(Mod.LOCK)
             paint()
             true
@@ -255,6 +341,8 @@ class KbService : InputMethodService() {
                 }
             )
         }
+        val shifted = shift != Mod.OFF
+        keyViews.forEach { (k, v) -> v.text = if (shifted) k.shifted else k.label }
     }
 
     private fun release() {
